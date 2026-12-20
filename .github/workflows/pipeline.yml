@@ -1,0 +1,103 @@
+name: Wellness prediction pipeline
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/**'
+      - 'model_building/**'
+      - 'deployment/app.py'
+      - '**/requirements.txt'
+      - '.github/workflows/pipeline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wellness-main
+  cancel-in-progress: false
+jobs:
+  register:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m model_building.check_data
+      - uses: actions/upload-artifact@v4
+        with:
+          name: registered-dataset
+          path: data/tourism.csv
+          if-no-files-found: error
+  prepare:
+    needs: register
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m model_building.partition
+      - uses: actions/upload-artifact@v4
+        with:
+          name: data-splits
+          path: splits/*.csv
+          if-no-files-found: error
+  train:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-splits
+          path: splits
+      - name: Tune, track and evaluate model
+        run: python -m model_building.fit_booster
+        env:
+          ENABLE_MLFLOW: '1'
+      - run: python -m model_building.smoke_test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trained-model
+          path: |
+            deployment/model.joblib
+            deployment/model_metadata.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: experiment-records
+          path: experiments/
+          if-no-files-found: error
+  publish:
+    needs: train
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          name: trained-model
+          path: deployment
+      - name: Commit trained model to main
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add deployment/model.joblib deployment/model_metadata.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update evaluated model [skip ci]"
+            git push origin main
+          fi
